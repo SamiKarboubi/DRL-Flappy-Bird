@@ -15,16 +15,15 @@ LEARNING_RATE   = 1e-3
 GAMMA           = 0.99
 BATCH_SIZE      = 512
 WARMUP_STEPS    = 3000
-TARGET_UPDATE_FREQ = 1000
+TARGET_UPDATE_FREQ = 4000
 EPSILON_START   = 1.0
 EPSILON_END     = 0.01
-EPSILON_DECAY   = 0.9998
-MAX_EPISODES    = 50000
+EPSILON_DECAY   = 0.99985
+MAX_EPISODES    = 20000
 
 pygame.font.init()
-WIN_WIDTH, WIN_HEIGHT = 500, 800
-JUMP_COOLDOWN = 250            
-FRAME_JUMP_COOLDOWN = 8        
+WIN_WIDTH, WIN_HEIGHT = 500, 800            
+FRAME_JUMP_COOLDOWN = 12       
 BIRDS_IMGS = [pygame.transform.scale2x(pygame.image.load(os.path.join("imgs", f"bird{i}.png"))) for i in range(1, 4)]
 PIPE_IMG   = pygame.transform.scale2x(pygame.image.load(os.path.join("imgs", "pipe.png")))
 BASE_IMG   = pygame.transform.scale2x(pygame.image.load(os.path.join("imgs", "base.png")))
@@ -85,7 +84,7 @@ class Bird:
 
 
 class Pipe:
-    GAP = 200
+    GAP = 220
     VEL = 5
 
     def __init__(self, x):
@@ -96,7 +95,7 @@ class Pipe:
         self.set_height()
 
     def set_height(self):
-        self.height = random.randrange(50, 450)
+        self.height = random.randrange(80, 410)
         self.top    = self.height - self.PIPE_TOP.get_height()
         self.bottom = self.height + self.GAP
 
@@ -165,13 +164,18 @@ def draw_window(win, bird, pipes, base, score, episode, epsilon):
 
 
 device     = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-online_net = QNetwork(6, 2).to(device)
-target_net = QNetwork(6, 2).to(device)
-target_net.load_state_dict(online_net.state_dict())
-target_net.eval()
+online_net1 = QNetwork(6, 2).to(device)
+online_net2 = QNetwork(6, 2).to(device)
+target_net1 = QNetwork(6, 2).to(device)
+target_net2 = QNetwork(6, 2).to(device)
+target_net1.load_state_dict(online_net1.state_dict())
+target_net2.load_state_dict(online_net2.state_dict())
+target_net1.eval()
+target_net2.eval()
 
-memory    = ReplayBuffer(capacity=200_000)
-optimizer = optim.Adam(online_net.parameters(), lr=LEARNING_RATE)
+memory    = ReplayBuffer(capacity=100_000)
+optimizer1 = optim.Adam(online_net1.parameters(), lr=LEARNING_RATE)
+optimizer2 = optim.Adam(online_net2.parameters(), lr=LEARNING_RATE)
 
 
 def train_step():
@@ -179,19 +183,31 @@ def train_step():
         return None
     states, actions, rewards, next_states, dones = memory.sample(BATCH_SIZE)
 
-    q_values = online_net(states).gather(1, actions.unsqueeze(1)).squeeze(1)
+    q_values1 = online_net1(states).gather(1, actions.unsqueeze(1)).squeeze(1)
+    q_values2 = online_net2(states).gather(1, actions.unsqueeze(1)).squeeze(1)
 
     with torch.no_grad():
-        next_actions = online_net(next_states).argmax(dim=1)
-        next_q       = target_net(next_states).gather(1, next_actions.unsqueeze(1)).squeeze(1)
+        next_actions = online_net1(next_states).argmax(dim=1)
+        next_q1      = target_net1(next_states).gather(1, next_actions.unsqueeze(1)).squeeze(1)
+        next_q2       = target_net2(next_states).gather(1, next_actions.unsqueeze(1)).squeeze(1)
+        next_q = torch.min(next_q1,next_q2)
         target_q     = rewards + GAMMA * next_q * (1 - dones)
 
-    loss = F.mse_loss(q_values, target_q)
-    optimizer.zero_grad()
-    loss.backward()
-    torch.nn.utils.clip_grad_norm_(online_net.parameters(), max_norm=10)
-    optimizer.step()
-    return loss.item()
+
+    loss1 = F.mse_loss(q_values1, target_q)
+    loss2 = F.mse_loss(q_values2, target_q)
+
+    optimizer1.zero_grad()
+    loss1.backward()
+    torch.nn.utils.clip_grad_norm_(online_net1.parameters(), max_norm=10)
+    optimizer1.step()
+
+    optimizer2.zero_grad()
+    loss2.backward()
+    torch.nn.utils.clip_grad_norm_(online_net2.parameters(), max_norm=10)
+    optimizer2.step()
+
+    return loss1.item() + loss2.item()
 
 
 def main():
@@ -223,11 +239,15 @@ def main():
             if total_steps < WARMUP_STEPS or random.random() < epsilon:
                 action = random.randint(0, 1)
             else:
-                online_net.eval()
+                online_net1.eval()
+                online_net2.eval()
                 with torch.no_grad():
                     s_t    = torch.FloatTensor(state).unsqueeze(0).to(device)
-                    action = online_net(s_t).argmax().item()
-                online_net.train()
+                    q1 = online_net1(s_t)
+                    q2 = online_net2(s_t)
+                    action = ((q1+q2)/2).argmax().item() 
+                online_net1.train()
+                online_net2.train()
 
             if action == 1 and frames_since_jump >= FRAME_JUMP_COOLDOWN:
                 bird.jump()
@@ -274,11 +294,12 @@ def main():
             episode_reward += reward
             total_steps    += 1
 
-            if total_steps >= WARMUP_STEPS and total_steps % 2 == 0:
+            if total_steps >= WARMUP_STEPS and total_steps % 4 == 0:
                 train_step()
 
             if total_steps % TARGET_UPDATE_FREQ == 0:
-                target_net.load_state_dict(online_net.state_dict())
+                target_net1.load_state_dict(online_net1.state_dict())
+                target_net2.load_state_dict(online_net2.state_dict())
 
             base.move()
 
@@ -290,21 +311,24 @@ def main():
             print(f"Ep {episode:4d} | Score {score:3d} | Reward {episode_reward:7.1f} | Mean-20 {mean_r:7.1f} | Eps {epsilon:.3f}")
             if mean_r > best_mean:
                 best_mean = mean_r
-                torch.save(online_net.state_dict(), "best_ddqn_flappy.pth")
+                torch.save(online_net1.state_dict(), "best_ddqn_flappy1.pth")
+                torch.save(online_net2.state_dict(), "best_ddqn_flappy2.pth")
                 print(f"  → Meilleur modèle sauvegardé (mean={mean_r:.1f})")
 
     pygame.quit()
     return episode_rewards
 
 
-def play_trained_model(model_path="best_ddqn_flappy.pth"):
+def play_trained_model(model_path1="best_ddqn_flappy1.pth", model_path2="best_ddqn_flappy2.pth"):
     """Joue à l'infini avec le modèle entraîné jusqu'à ce que l'utilisateur quitte."""
     win = pygame.display.set_mode((WIN_WIDTH, WIN_HEIGHT))
     pygame.display.set_caption("Flappy Bird — Trained Agent")
     clock = pygame.time.Clock()
 
-    online_net.load_state_dict(torch.load(model_path, map_location=device))
-    online_net.eval()
+    online_net1.load_state_dict(torch.load(model_path1, map_location=device))
+    online_net2.load_state_dict(torch.load(model_path2, map_location=device))
+    online_net1.eval()
+    online_net2.eval()
 
     game = 1
     best_score = 0
@@ -326,11 +350,12 @@ def play_trained_model(model_path="best_ddqn_flappy.pth"):
                 if event.type == pygame.QUIT:
                     pygame.quit()
                     return
-
-            
+      
             with torch.no_grad():
                 s_t    = torch.FloatTensor(state).unsqueeze(0).to(device)
-                action = online_net(s_t).argmax().item()
+                q1 = online_net1(s_t)
+                q2 = online_net2(s_t)
+                action = ((q1+q2)/2).argmax().item() 
 
             if action == 1 and frames_since_jump >= FRAME_JUMP_COOLDOWN:
                 bird.jump()
@@ -371,7 +396,7 @@ def play_trained_model(model_path="best_ddqn_flappy.pth"):
 
 if __name__ == "__main__":
 
-    if len(sys.argv[1]) > 1:
+    if len(sys.argv) > 1:
 
         arg = sys.argv[1]
 
@@ -393,7 +418,7 @@ if __name__ == "__main__":
 
         elif arg == "-test":
 
-            play_trained_model(model_path="best_ddqn_flappy.pth")
+            play_trained_model()
 
         else:
 
