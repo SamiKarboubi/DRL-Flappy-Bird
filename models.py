@@ -28,6 +28,39 @@ class QNetwork(nn.Module):
     def forward(self , x):
         return self.net(x)
     
+class DuelingQNetwork(nn.Module):
+
+    def __init__(self,state_size, action_size):
+
+        super(DuelingQNetwork,self).__init__()
+
+        self.net = nn.Sequential(
+            nn.Linear(state_size,64),
+            nn.LayerNorm(64),
+            nn.ReLU(),
+            nn.Linear(64,64),
+            nn.LayerNorm(64),
+            nn.ReLU(),
+        )
+
+        self.v = nn.Sequential(
+            nn.Linear(64,32),
+            nn.ReLU(),
+            nn.Linear(32,1)
+        )
+
+        self.a = nn.Sequential(
+            nn.Linear(64,32),
+            nn.ReLU(),
+            nn.Linear(32,action_size)
+        )
+
+    def forward(self , x):
+        x = self.net(x)
+        a = self.a(x)
+        v = self.v(x)
+        return v + (a - a.mean(dim=1, keepdim=True))
+    
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 class ReplayBuffer:
